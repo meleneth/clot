@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+blood --version
+blood --frozen check
+blood --frozen lint
+blood --frozen test --engine native
+blood --frozen test --engine native --release
+blood --frozen test --engine vm --skip-tag native-only
+blood --frozen run --release fleet.main

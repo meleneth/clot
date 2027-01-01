@@ -1,0 +1,7 @@
+Package {
+    name: "fleet"
+    version: "0.1.0"
+    entry: "fleet.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "clot", source: .Path { path: "../.." }, caps: [] }]
+}

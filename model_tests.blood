@@ -1,0 +1,112 @@
+namespace clot
+
+@derive(Copy, Eq, Hash, Show, std.Variants, std.EnumTag)
+priv enum Phase { Ready, Running, Finished, Exhausted }
+
+@derive(Copy, Eq, Hash, Show, std.Variants, std.EnumTag)
+priv enum Signal { Start, Fail, Finish, Reset }
+
+@derive(Copy, Eq, Hash)
+priv struct Data { attempts: u64 }
+
+@derive(Copy, Eq, Hash)
+priv struct Snapshot { phase: Phase, data: Data }
+
+priv fn signal_kind(signal: Signal) -> Signal { signal }
+priv fn can_retry(data: Data, _signal: Signal) -> bool { data.attempts < 2 }
+priv fn attempted(mut data: Data, _signal: Signal) { data.attempts += 1 }
+priv fn reset_data(mut data: Data, _signal: Signal) { data.attempts = 0 }
+
+priv fn retry_definition() -> Result<Definition<Phase, Signal, Signal, Data>, BuildError> {
+    Definition.compile<Phase, Signal, Signal, Data>(.Ready, signal_kind, [
+        Transition { source: .Ready, event: .Start, target: .Running },
+        Transition { source: .Running, event: .Fail, target: .Running, guard: .Some(can_retry), action: .Some(attempted), mode: .Internal },
+        Transition { source: .Running, event: .Fail, target: .Exhausted },
+        Transition { source: .Running, event: .Finish, target: .Finished },
+        Transition { source: .Finished, event: .Reset, target: .Ready, action: .Some(reset_data) },
+        Transition { source: .Exhausted, event: .Reset, target: .Ready, action: .Some(reset_data) }
+    ], [])
+}
+
+@derive(Copy)
+priv struct Reference {}
+
+impl verify.Model<Snapshot, Signal> for Reference {
+    fn init(_model: Self, mut out: Vec<Snapshot>) {
+        out.push(Snapshot { phase: .Ready, data: Data { attempts: 0 } })
+    }
+    fn actions(_model: Self, _snapshot: Snapshot, mut out: Vec<Signal>) {
+        for signal in std.Variants.values<Signal>() { out.push(signal) }
+    }
+    fn step(_model: Self, snapshot: Snapshot, signal: Signal) -> Option<Snapshot> {
+        let next = snapshot
+        match (snapshot.phase, signal) {
+            (.Ready, .Start) => next.phase = .Running
+            (.Running, .Fail) => {
+                if next.data.attempts < 2 { next.data.attempts += 1 }
+                else { next.phase = .Exhausted }
+            }
+            (.Running, .Finish) => next.phase = .Finished
+            (.Finished, .Reset) | (.Exhausted, .Reset) => {
+                next.phase = .Ready
+                next.data.attempts = 0
+            }
+            _ => ()
+        }
+        .Some(next)
+    }
+    fn check(_model: Self, snapshot: Snapshot, mut broken: Vec<verify.FailureId>) {
+        if snapshot.data.attempts > 2 || (snapshot.phase == .Exhausted && snapshot.data.attempts != 2) {
+            broken.push(verify.FailureId.invariant("retry", .Custom("retry-bound")))
+        }
+    }
+}
+
+impl verify.Named<Signal> for Reference {
+    fn action_name(_model: Self, signal: Signal) -> str { "${signal}" }
+}
+
+priv struct Actual {
+    definition: Definition<Phase, Signal, Signal, Data>
+    machine: Machine<Phase>
+    data: Data
+}
+
+impl verify.Sut<Snapshot, Signal> for Actual {
+    fn reset(mut sut: Self) {
+        sut.machine = sut.definition.start()
+        sut.data = Data { attempts: 0 }
+    }
+    fn apply(mut sut: Self, signal: Signal) fails { verify.Refused } {
+        let _ = sut.definition.dispatch(mut sut.machine, mut sut.data, signal)
+    }
+    fn observe(sut: Self) -> Snapshot {
+        Snapshot { phase: sut.machine.state(), data: sut.data }
+    }
+}
+
+test "Blood verify exhaustively checks bounded retry model against real dispatch" {
+    let .Ok(definition) = retry_definition() else { assert false; return }
+    let machine = definition.start()
+    let sut = Actual { definition: move definition, machine, data: Data { attempts: 0 } }
+    let spec = verify.spec<Reference, Snapshot, Signal>(Reference {})
+    let space = spec.explore(.{ name: "clot-retry" })
+    spec.conform(space, mut sut, .{ name: "clot-dispatch" })
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn dispatch_hot(definition: Definition<Phase, Signal, Signal, Data>, mut machine: Machine<Phase>, mut data: Data) {
+    definition.dispatch(mut machine, mut data, .Start)
+    definition.dispatch(mut machine, mut data, .Fail)
+    definition.dispatch(mut machine, mut data, .Finish)
+    let _ = definition.dispatch(mut machine, mut data, .Reset)
+}
+
+@tag("native-only")
+test "dispatch hot path allocates and copies no buffers" {
+    let .Ok(definition) = retry_definition() else { assert false; return }
+    let machine = definition.start()
+    let data = Data { attempts: 0 }
+    for _ in 0..1000 { dispatch_hot(definition, mut machine, mut data) }
+    assert machine.state() == .Ready && data.attempts == 0
+}

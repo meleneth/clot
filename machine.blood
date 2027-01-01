@@ -1,0 +1,337 @@
+namespace clot
+
+/// External self transitions run exit and entry hooks; internal transitions do not.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    External
+    Internal
+}
+
+/// A declarative row. Guards are evaluated in declaration order within a state/event cell.
+@derive(Copy)
+pub struct Transition<S: Discard, K: Discard, E: Discard, C: Discard> {
+    source: S
+    event: K
+    target: S
+    guard: Option<fn(C, E) -> bool> = .None
+    action: Option<fn(mut C, E) -> ()> = .None
+    mode: Mode = .External
+}
+
+@derive(Copy)
+pub struct Hooks<S: Discard, E: Discard, C: Discard> {
+    state: S
+    enter: Option<fn(mut C, E) -> ()> = .None
+    exit: Option<fn(mut C, E) -> ()> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum BuildError {
+    EmptyDomain
+    DomainTooLarge
+    InvalidInitial
+    InvalidState { row: u64 }
+    InvalidEvent { row: u64 }
+    InvalidInternal { row: u64 }
+    Shadowed { row: u64 }
+    InvalidHook { hook: u64 }
+    DuplicateHook { hook: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome<S: Discard> {
+    Transitioned { source: S, target: S, row: u64, mode: Mode }
+    GuardRejected { state: S }
+    Unhandled { state: S }
+}
+
+/// The state alone; tables are shared across any number of machines.
+@derive(Copy, Eq)
+pub struct Machine<S: Discard> {
+    priv state: S
+}
+
+pub fn Machine.state<S: std.Copy>(machine: Machine<S>) -> S {
+    machine.state
+}
+
+@derive(Copy)
+priv struct CompiledRow<S: Discard, K: Discard, E: Discard, C: Discard> {
+    row: Transition<S, K, E, C>
+    declaration: u64
+}
+
+@derive(Copy)
+priv struct HookPair<E: Discard, C: Discard> {
+    enter: Option<fn(mut C, E) -> ()>
+    exit: Option<fn(mut C, E) -> ()>
+}
+
+/// Immutable, shared definition, indexed by state/event ordinal.
+pub struct Definition<S: Discard, K: Discard, E: Discard, C: Discard> {
+    priv initial: S
+    priv classify: fn(E) -> K
+    priv offsets: Vec<u64>
+    priv rows: Vec<CompiledRow<S, K, E, C>>
+    priv hooks: Vec<HookPair<E, C>>
+    priv kinds: u64
+}
+
+/// A deliberately bounded dense table; protects against accidental multi-gigabyte matrices.
+pub const MAX_CELLS: u64 = 1048576
+
+pub fn Definition.compile<
+    S: std.Copy + std.Variants + std.EnumTag,
+    K: std.Copy + std.Variants + std.EnumTag,
+    E: std.Storable,
+    C: std.Storable
+>(
+    initial: S,
+    classify: fn(E) -> K,
+    transitions: [Transition<S, K, E, C>],
+    hooks: [Hooks<S, E, C>]
+) -> Result<Definition<S, K, E, C>, BuildError> {
+    let states = std.Variants.count<S>()
+    let kinds = std.Variants.count<K>()
+    if states == 0 || kinds == 0 { return .Err(.EmptyDomain) }
+    if states > MAX_CELLS / kinds { return .Err(.DomainTooLarge) }
+    if initial.tag() >= states { return .Err(.InvalidInitial) }
+    let cells = states * kinds
+
+    // Count each cell and reject rows after an unconditional fallback.
+    let counts = Vec.filled(cells, 0u64)
+    let closed = Vec.filled(cells, false)
+    for i in 0..transitions.len() {
+        let row = transitions[i]
+        let source = row.source.tag()
+        let target = row.target.tag()
+        let event = row.event.tag()
+        if source >= states || target >= states { return .Err(.InvalidState { row: i }) }
+        if event >= kinds { return .Err(.InvalidEvent { row: i }) }
+        if row.mode == .Internal && source != target { return .Err(.InvalidInternal { row: i }) }
+        let cell = source * kinds + event
+        if closed[cell] { return .Err(.Shadowed { row: i }) }
+        if row.guard.is_none() { closed[cell] = true }
+        counts[cell] += 1
+    }
+
+    // Stable counting scatter: contiguous candidate rows per cell, no sorting or hashing.
+    let offsets = Vec.with_capacity<u64>(cells + 1)
+    let total: u64 = 0
+    for count in counts {
+        offsets.push(total)
+        total += count
+    }
+    offsets.push(total)
+    let ordered: Vec<CompiledRow<S, K, E, C>> = if total == 0 {
+        []
+    } else {
+        Vec.filled(total, CompiledRow { row: transitions[0], declaration: 0 })
+    }
+    let cursors = Vec.filled(cells, 0u64)
+    for i in 0..transitions.len() {
+        let row = transitions[i]
+        let cell = row.source.tag() * kinds + row.event.tag()
+        let index = offsets[cell] + cursors[cell]
+        ordered[index] = CompiledRow { row, declaration: i }
+        cursors[cell] += 1
+    }
+
+    let pairs = Vec.filled(states, HookPair<E, C> { enter: .None, exit: .None })
+    let seen = Vec.filled(states, false)
+    for i in 0..hooks.len() {
+        let hook = hooks[i]
+        let index = hook.state.tag()
+        if index >= states { return .Err(.InvalidHook { hook: i }) }
+        if seen[index] { return .Err(.DuplicateHook { hook: i }) }
+        seen[index] = true
+        pairs[index] = HookPair { enter: hook.enter, exit: hook.exit }
+    }
+
+    .Ok(Definition { initial, classify, offsets, rows: ordered, hooks: pairs, kinds })
+}
+
+pub fn Definition.start<S: std.Copy, K, E, C>(definition: Definition<S, K, E, C>) -> Machine<S> {
+    Machine { state: definition.initial }
+}
+
+/// Restore a state-only snapshot without executing hooks. Context restoration is caller-owned.
+pub fn Definition.restore<S: std.Copy + std.EnumTag, K, E, C>(definition: Definition<S, K, E, C>, state: S) -> Option<Machine<S>> {
+    if state.tag() >= definition.hooks.len() { return .None }
+    .Some(Machine { state })
+}
+
+pub fn Definition.transition_count<S, K, E, C>(definition: Definition<S, K, E, C>) -> u64 {
+    definition.rows.len()
+}
+
+@derive(Copy)
+priv enum Selection {
+    Selected(u64)
+    Rejected
+    Missing
+}
+
+@inline
+priv fn Definition.select<S: std.Copy + std.EnumTag, K: std.Copy + std.EnumTag, E: std.Storable, C: std.Storable>(
+    definition: Definition<S, K, E, C>, state: S, context: C, event: E
+) -> Selection {
+    let classify = definition.classify
+    let kind = classify(event)
+    let source = state.tag()
+    let key = kind.tag()
+    if source >= definition.hooks.len() || key >= definition.kinds { return .Missing }
+    let cell = source * definition.kinds + key
+    let start = definition.offsets[cell]
+    let end = definition.offsets[cell + 1]
+    if start == end { return .Missing }
+    for index in start..end {
+        let row = definition.rows[index].row
+        if row.guard is .Some(guard) {
+            if !guard(context, event) { continue }
+        }
+        return .Selected(index)
+    }
+    .Rejected
+}
+
+priv fn Definition.outcome<S: std.Copy, K, E, C>(
+    definition: Definition<S, K, E, C>, state: S, selection: Selection
+) -> Outcome<S> {
+    match selection {
+        .Selected(index) => {
+            let compiled = definition.rows[index]
+            .Transitioned { source: state, target: compiled.row.target, row: compiled.declaration, mode: compiled.row.mode }
+        }
+        .Rejected => .GuardRejected { state }
+        .Missing => .Unhandled { state }
+    }
+}
+
+/// Evaluate guards and resolve the same transition that dispatch would take, without effects.
+pub fn Definition.preview<S: std.Copy + std.EnumTag, K: std.Copy + std.EnumTag, E: std.Storable, C: std.Storable>(
+    definition: Definition<S, K, E, C>, machine: Machine<S>, context: C, event: E
+) -> Outcome<S> {
+    definition.outcome(machine.state, definition.select(machine.state, context, event))
+}
+
+/// Run exit -> action -> commit state -> enter. Unhandled or rejected events are side-effect free.
+pub fn Definition.dispatch<S: std.Copy + std.EnumTag, K: std.Copy + std.EnumTag, E: std.Storable, C: std.Storable>(
+    definition: Definition<S, K, E, C>, mut machine: Machine<S>, mut context: C, event: E
+) -> Outcome<S> {
+    let selection = definition.select(machine.state, context, event)
+    let result = definition.outcome(machine.state, selection)
+    if selection is .Selected(index) {
+        let row = definition.rows[index].row
+        if row.mode == .External {
+            if definition.hooks[machine.state.tag()].exit is .Some(exit) { exit(mut context, event) }
+        }
+        if row.action is .Some(action) { action(mut context, event) }
+        machine.state = row.target
+        if row.mode == .External {
+            if definition.hooks[machine.state.tag()].enter is .Some(enter) { enter(mut context, event) }
+        }
+    }
+    result
+}
+
+/// An authored transition, without callbacks. Declaration is the original row index.
+@derive(Copy, Eq, Show)
+pub struct Edge<S: Discard, K: Discard> {
+    source: S
+    event: K
+    target: S
+    declaration: u64
+    mode: Mode
+    guarded: bool
+}
+
+/// Structural reachability ignores guard feasibility; terminal means no authored outgoing rows.
+pub struct GraphReport<S: Discard> {
+    reachable: Vec<S>
+    unreachable: Vec<S>
+    terminal: Vec<S>
+}
+
+priv struct Search<S: Discard, K: Discard> {
+    seen: Vec<bool>
+    previous: Vec<Option<Edge<S, K>>>
+}
+
+priv fn CompiledRow.edge<S: std.Copy, K: std.Copy, E, C>(compiled: CompiledRow<S, K, E, C>) -> Edge<S, K> {
+    Edge {
+        source: compiled.row.source,
+        event: compiled.row.event,
+        target: compiled.row.target,
+        declaration: compiled.declaration,
+        mode: compiled.row.mode,
+        guarded: compiled.row.guard.is_some()
+    }
+}
+
+/// Edges in deterministic state/event order, with stable priority within each bucket.
+pub fn Definition.edges<S: std.Copy, K: std.Copy, E, C>(definition: Definition<S, K, E, C>) -> Vec<Edge<S, K>> {
+    let edges = Vec.with_capacity<Edge<S, K>>(definition.rows.len())
+    for compiled in definition.rows { edges.push(compiled.edge().clone()) }
+    edges
+}
+
+priv fn Definition.search<S: std.Copy + std.EnumTag, K: std.Copy, E, C>(definition: Definition<S, K, E, C>) -> Search<S, K> {
+    let n = definition.hooks.len()
+    let seen = Vec.filled(n, false)
+    let previous: Vec<Option<Edge<S, K>>> = Vec.filled(n, .None)
+    let queue = Vec.with_capacity<S>(n)
+    seen[definition.initial.tag()] = true
+    queue.push(definition.initial)
+    let head: u64 = 0
+    while head < queue.len() {
+        let state = queue[head]
+        head += 1
+        let first = definition.offsets[state.tag() * definition.kinds]
+        let last = definition.offsets[(state.tag() + 1) * definition.kinds]
+        for index in first..last {
+            let edge = definition.rows[index].edge()
+            let target = edge.target.tag()
+            if !seen[target] {
+                seen[target] = true
+                previous[target] = .Some(edge)
+                queue.push(edge.target)
+            }
+        }
+    }
+    Search { seen, previous }
+}
+
+pub fn Definition.graph_report<S: std.Copy + std.EnumTag + std.Variants, K: std.Copy, E, C>(
+    definition: Definition<S, K, E, C>
+) -> GraphReport<S> {
+    let search = definition.search()
+    let reachable: Vec<S> = []
+    let unreachable: Vec<S> = []
+    let terminal: Vec<S> = []
+    for state in std.Variants.values<S>() {
+        let index = state.tag()
+        if search.seen[index] { reachable.push(state.clone()) } else { unreachable.push(state.clone()) }
+        if definition.offsets[index * definition.kinds] == definition.offsets[(index + 1) * definition.kinds] {
+            terminal.push(state.clone())
+        }
+    }
+    GraphReport { reachable, unreachable, terminal }
+}
+
+/// Shortest structural witness path (ignores guard predicates); initial state has an empty path.
+pub fn Definition.shortest_path<S: std.Copy + std.EnumTag, K: std.Copy, E, C>(
+    definition: Definition<S, K, E, C>, target: S
+) -> Option<Vec<Edge<S, K>>> {
+    let search = definition.search()
+    let index = target.tag()
+    if index >= search.seen.len() || !search.seen[index] { return .None }
+    let path: Vec<Edge<S, K>> = []
+    let current = index
+    while search.previous[current] is .Some(edge) {
+        path.push(edge)
+        current = edge.source.tag()
+    }
+    path.reverse()
+    .Some(path)
+}

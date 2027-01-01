@@ -1,0 +1,17 @@
+namespace fleet
+
+pub fn bench_dispatch_100k(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(table) = definition() else { return 0 }
+    let fleet = Vec.filled(100000, table.start())
+    let agents = Vec.filled(100000, Agent { jobs: 0 })
+    while b.step() {
+        for i in 0..fleet.len() {
+            table.dispatch(mut fleet[i], mut agents[i], .Assign)
+            table.dispatch(mut fleet[i], mut agents[i], .Finish)
+            table.dispatch(mut fleet[i], mut agents[i], .Reset)
+        }
+    }
+    let jobs = 0u64
+    for agent in agents { jobs += agent.jobs }
+    jobs
+}

@@ -1,0 +1,48 @@
+namespace fleet
+
+@derive(Copy, Eq, Show, std.Variants, std.EnumTag)
+pub enum State { Idle, Running, Complete }
+
+@derive(Copy, Eq, Show, std.Variants, std.EnumTag)
+pub enum Event { Assign, Finish, Reset }
+
+@derive(Copy)
+pub struct Agent { jobs: u64 }
+
+pub fn kind(event: Event) -> Event { event }
+pub fn record(mut agent: Agent, _event: Event) { agent.jobs += 1 }
+
+pub fn definition() -> Result<clot.Definition<State, Event, Event, Agent>, clot.BuildError> {
+    clot.Definition.compile<State, Event, Event, Agent>(.Idle, kind, [
+        clot.Transition { source: .Idle, event: .Assign, target: .Running },
+        clot.Transition { source: .Running, event: .Finish, target: .Complete, action: .Some(record) },
+        clot.Transition { source: .Complete, event: .Reset, target: .Idle }
+    ], [])
+}
+
+pub fn simulate(count: u64) -> u64 {
+    let .Ok(table) = definition() else { return 0 }
+    let fleet = Vec.filled(count, table.start())
+    let agents = Vec.filled(count, Agent { jobs: 0 })
+    for i in 0..count {
+        table.dispatch(mut fleet[i], mut agents[i], .Assign)
+        table.dispatch(mut fleet[i], mut agents[i], .Finish)
+        table.dispatch(mut fleet[i], mut agents[i], .Reset)
+    }
+    let jobs = 0u64
+    for i in 0..count {
+        assert fleet[i].state() == .Idle
+        jobs += agents[i].jobs
+    }
+    jobs
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let count = 1000000u64
+    std.sys.Stdio.write_out("agents: ${count}, completed: ${simulate(count)}, machine bytes: ${std.mem.size_of<clot.Machine<State>>()}\n")?
+}
+
+test "external package runs independent machines on a shared table" {
+    assert simulate(100) == 100
+}
+

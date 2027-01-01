@@ -1,0 +1,187 @@
+namespace clot
+
+@derive(Copy, Eq, Show, std.Variants, std.EnumTag)
+priv enum State { Idle, Working, Done, Failed, Isolated }
+
+@derive(Copy, Eq, Show, std.Variants, std.EnumTag)
+priv enum Kind { Assign, Progress, Complete, Fail, Reset }
+
+priv enum Event {
+    Assign { work: str }
+    Progress { amount: u64 }
+    Complete
+    Fail
+    Reset
+}
+
+priv struct Context {
+    retries: u64
+    progress: u64
+    log: Vec<str>
+}
+
+priv fn classify(event: Event) -> Kind {
+    match event {
+        .Assign { .. } => .Assign
+        .Progress { .. } => .Progress
+        .Complete => .Complete
+        .Fail => .Fail
+        .Reset => .Reset
+    }
+}
+
+priv fn assign(mut context: Context, event: Event) {
+    if event is .Assign { work } { context.log.push(work.clone()) }
+}
+
+priv fn progress(mut context: Context, event: Event) {
+    if event is .Progress { amount } { context.progress += amount }
+}
+
+priv fn retry(context: Context, _event: Event) -> bool {
+    context.retries < 2
+}
+
+priv fn count_retry(mut context: Context, _event: Event) {
+    context.retries += 1
+    context.log.push("retry")
+}
+
+priv fn has_progress(context: Context, _event: Event) -> bool {
+    context.progress != 0
+}
+
+priv fn idle_exit(mut context: Context, _event: Event) {
+    context.log.push("idle exit")
+}
+
+priv fn working_enter(mut context: Context, _event: Event) {
+    context.log.push("working enter")
+}
+
+priv fn working_exit(mut context: Context, _event: Event) {
+    context.log.push("working exit")
+}
+
+priv fn done_enter(mut context: Context, _event: Event) {
+    context.log.push("done enter")
+}
+
+priv fn table() -> Result<Definition<State, Kind, Event, Context>, BuildError> {
+    Definition.compile<State, Kind, Event, Context>(
+        .Idle, classify,
+        [
+            Transition { source: .Idle, event: .Assign, target: .Working, action: .Some(assign) },
+            Transition { source: .Working, event: .Progress, target: .Working, mode: .Internal, action: .Some(progress) },
+            Transition { source: .Working, event: .Fail, target: .Working, guard: .Some(retry), action: .Some(count_retry) },
+            Transition { source: .Failed, event: .Reset, target: .Idle },
+            Transition { source: .Working, event: .Fail, target: .Failed },
+            Transition { source: .Working, event: .Complete, target: .Done, guard: .Some(has_progress) }
+        ],
+        [
+            Hooks { state: .Idle, exit: .Some(idle_exit) },
+            Hooks { state: .Working, enter: .Some(working_enter), exit: .Some(working_exit) },
+            Hooks { state: .Done, enter: .Some(done_enter) }
+        ]
+    )
+}
+
+priv fn fresh() -> Context {
+    Context { retries: 0, progress: 0, log: [] }
+}
+
+test "dispatch executes exit action and entry in order and borrows payload" {
+    let .Ok(definition) = table() else { assert false; return }
+    let machine = definition.start()
+    let context = fresh()
+    let event = Event.Assign { work: "an owned job payload longer than the inline string limit" }
+    let expected = Outcome.Transitioned { source: State.Idle, target: State.Working, row: 0, mode: Mode.External }
+    assert definition.preview(machine, context, event) == expected
+    assert context.log.is_empty()
+    assert definition.dispatch(mut machine, mut context, event) == expected
+    assert machine.state() == .Working
+    assert context.log == ["idle exit", "an owned job payload longer than the inline string limit", "working enter"]
+    assert event is .Assign { .. }
+}
+
+test "guards and fallback retain declaration order within indexed buckets" {
+    let .Ok(definition) = table() else { assert false; return }
+    let machine = definition.start()
+    let context = fresh()
+    definition.dispatch(mut machine, mut context, .Assign { work: "job" })
+    for _ in 0..2 {
+        assert definition.dispatch(mut machine, mut context, .Fail) == .Transitioned { source: .Working, target: .Working, row: 2, mode: .External }
+    }
+    assert context.retries == 2
+    assert definition.dispatch(mut machine, mut context, .Fail) == .Transitioned { source: .Working, target: .Failed, row: 4, mode: .External }
+    assert machine.state() == .Failed
+    assert definition.dispatch(mut machine, mut context, .Reset) == .Transitioned { source: .Failed, target: .Idle, row: 3, mode: .External }
+}
+
+test "internal transitions skip hooks and rejected or missing events change nothing" {
+    let .Ok(definition) = table() else { assert false; return }
+    let machine = definition.start()
+    let context = fresh()
+    assert definition.dispatch(mut machine, mut context, .Complete) == .Unhandled { state: .Idle }
+    assert context.log.is_empty()
+    definition.dispatch(mut machine, mut context, .Assign { work: "job" })
+    assert definition.dispatch(mut machine, mut context, .Complete) == .GuardRejected { state: .Working }
+    let before = context.log.len()
+    assert definition.dispatch(mut machine, mut context, .Progress { amount: 5 }) == .Transitioned { source: .Working, target: .Working, row: 1, mode: .Internal }
+    assert context.log.len() == before
+    assert context.progress == 5
+    assert definition.dispatch(mut machine, mut context, .Complete) == .Transitioned { source: .Working, target: .Done, row: 5, mode: .External }
+    assert context.log[before] == "working exit"
+    assert context.log[before + 1] == "done enter"
+    assert machine.state() == .Done
+}
+
+test "compile rejects an unconditional row shadowing a later candidate" {
+    let result = Definition.compile<State, Kind, Event, Context>(.Idle, classify, [
+        Transition { source: .Idle, event: .Assign, target: .Working },
+        Transition { source: .Idle, event: .Assign, target: .Failed, guard: .Some(retry) }
+    ], [])
+    assert result is .Err(.Shadowed { row: 1 })
+}
+
+test "compile rejects duplicate hooks and invalid internal targets" {
+    let invalid = Definition.compile<State, Kind, Event, Context>(.Idle, classify, [
+        Transition { source: .Idle, event: .Assign, target: .Working, mode: .Internal }
+    ], [])
+    assert invalid is .Err(.InvalidInternal { row: 0 })
+    let duplicate = Definition.compile<State, Kind, Event, Context>(.Idle, classify, [], [
+        Hooks { state: .Idle },
+        Hooks { state: .Idle }
+    ])
+    assert duplicate is .Err(.DuplicateHook { hook: 1 })
+}
+
+test "empty definitions work and snapshots share no table allocation" {
+    let result = Definition.compile<State, Kind, Event, Context>(.Idle, classify, [], [])
+    let .Ok(definition) = result else { assert false; return }
+    assert definition.transition_count() == 0
+    let a = definition.start()
+    let .Some(b) = definition.restore(.Done) else { assert false; return }
+    assert a.state() == .Idle && b.state() == .Done
+    let context = fresh()
+    assert definition.dispatch(mut a, mut context, .Reset) == .Unhandled { state: .Idle }
+    assert b.state() == .Done
+    assert std.mem.size_of<Machine<State>>() == std.mem.size_of<State>()
+}
+
+test "graph reports unreachable states and shortest structural witnesses" {
+    let .Ok(definition) = table() else { assert false; return }
+    let report = definition.graph_report()
+    assert report.reachable == [.Idle, .Working, .Done, .Failed]
+    assert report.unreachable == [.Isolated]
+    assert report.terminal == [.Done, .Isolated]
+    let .Some(path) = definition.shortest_path(.Done) else { assert false; return }
+    assert path.len() == 2
+    assert path[0].declaration == 0
+    assert path[1].declaration == 5
+    assert path[1].guarded
+    assert definition.shortest_path(.Isolated).is_none()
+    let .Some(empty) = definition.shortest_path(.Idle) else { assert false; return }
+    assert empty.is_empty()
+    assert definition.edges().len() == 6
+}
