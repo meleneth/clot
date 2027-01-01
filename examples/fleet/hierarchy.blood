@@ -1,0 +1,34 @@
+namespace fleet
+
+@derive(Copy, Eq, Show, std.Variants, std.EnumTag)
+priv enum Phase { Available, Idle, Running, Offline }
+
+@derive(Copy, Eq, Show, std.Variants, std.EnumTag)
+priv enum Command { Start, Stop, Wake }
+
+priv fn command_kind(command: Command) -> Command { command }
+
+priv fn agent_hierarchy() -> Result<clot.HierarchicalDefinition<Phase, Command, Command, Agent>, clot.HierarchyError> {
+    clot.HierarchicalDefinition.compile<Phase, Command, Command, Agent>(.Available, command_kind, [
+        clot.Transition { source: .Idle, event: .Start, target: .Running },
+        clot.Transition { source: .Available, event: .Stop, target: .Offline },
+        clot.Transition { source: .Offline, event: .Wake, target: .Available }
+    ], [], [
+        clot.Node { state: .Available, initial: .Some(.Idle) },
+        clot.Node { state: .Idle, parent: .Some(.Available) },
+        clot.Node { state: .Running, parent: .Some(.Available) }
+    ])
+}
+
+test "external consumer handles a parent transition from the active child" {
+    let .Ok(table) = agent_hierarchy() else { assert false; return }
+    let agent = Agent { jobs: 0 }
+    let machine = table.start()
+    table.dispatch(mut machine, mut agent, .Start)
+    assert table.is_active(machine, .Available)
+    assert machine.state() == .Running
+    table.dispatch(mut machine, mut agent, .Stop)
+    assert machine.state() == .Offline
+    table.dispatch(mut machine, mut agent, .Wake)
+    assert machine.state() == .Idle
+}

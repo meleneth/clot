@@ -177,7 +177,13 @@ priv fn Definition.select<S: std.Copy + std.EnumTag, K: std.Copy + std.EnumTag, 
     definition: Definition<S, K, E, C>, state: S, context: C, event: E
 ) -> Selection {
     let classify = definition.classify
-    let kind = classify(event)
+    definition.select_kind(state, context, event, classify(event))
+}
+
+@inline
+priv fn Definition.select_kind<S: std.Copy + std.EnumTag, K: std.Copy + std.EnumTag, E: std.Storable, C: std.Storable>(
+    definition: Definition<S, K, E, C>, state: S, context: C, event: E, kind: K
+) -> Selection {
     let source = state.tag()
     let key = kind.tag()
     if source >= definition.hooks.len() || key >= definition.kinds { return .Missing }
@@ -334,4 +340,234 @@ pub fn Definition.shortest_path<S: std.Copy + std.EnumTag, K: std.Copy, E, C>(
     }
     path.reverse()
     .Some(path)
+}
+
+/// One hierarchy node. Omitted states are root leaves. Compound states require an initial child.
+@derive(Copy)
+pub struct Node<S: Discard> {
+    state: S
+    parent: Option<S> = .None
+    initial: Option<S> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum HierarchyError {
+    Table(BuildError)
+    InvalidNode { node: u64 }
+    DuplicateNode { node: u64 }
+    ParentCycle { state: u64 }
+    DepthLimit { state: u64 }
+    MissingInitial { state: u64 }
+    InvalidInitialChild { state: u64 }
+}
+
+/// Maximum number of active states, including the leaf. Paths are compiled once, not per machine.
+pub const MAX_DEPTH: u64 = 128
+
+pub struct HierarchicalDefinition<S: Discard, K: Discard, E: Discard, C: Discard> {
+    priv table: Definition<S, K, E, C>
+    priv paths: Vec<Vec<S>>
+    priv leaves: Vec<S>
+}
+
+pub fn HierarchicalDefinition.compile<
+    S: std.Copy + std.Variants + std.EnumTag,
+    K: std.Copy + std.Variants + std.EnumTag,
+    E: std.Storable,
+    C: std.Storable
+>(
+    initial: S, classify: fn(E) -> K,
+    transitions: [Transition<S, K, E, C>], hooks: [Hooks<S, E, C>], nodes: [Node<S>]
+) -> Result<HierarchicalDefinition<S, K, E, C>, HierarchyError> {
+    let table_result = Definition.compile<S, K, E, C>(initial, classify, transitions, hooks)
+    let table = match move table_result {
+        .Ok(value) => move value
+        .Err(error) => return .Err(.Table(error))
+    }
+    let n = table.hooks.len()
+    let parents: Vec<Option<S>> = Vec.filled(n, .None)
+    let initials: Vec<Option<S>> = Vec.filled(n, .None)
+    let seen = Vec.filled(n, false)
+    let children = Vec.filled(n, 0u64)
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        let index = node.state.tag()
+        if index >= n { return .Err(.InvalidNode { node: i }) }
+        if seen[index] { return .Err(.DuplicateNode { node: i }) }
+        seen[index] = true
+        if node.parent is .Some(parent) {
+            if parent.tag() >= n { return .Err(.InvalidNode { node: i }) }
+            children[parent.tag()] += 1
+        }
+        if node.initial is .Some(child) {
+            if child.tag() >= n { return .Err(.InvalidNode { node: i }) }
+        }
+        parents[index] = node.parent
+        initials[index] = node.initial
+    }
+    for i in 0..n {
+        if initials[i] is .Some(child) {
+            if parents[child.tag()] is .Some(parent) {
+                if parent.tag() != i { return .Err(.InvalidInitialChild { state: i }) }
+            } else { return .Err(.InvalidInitialChild { state: i }) }
+        } else if children[i] != 0 { return .Err(.MissingInitial { state: i }) }
+    }
+    let paths = Vec.with_capacity<Vec<S>>(n)
+    let leaves = Vec.with_capacity<S>(n)
+    for state in std.Variants.values<S>() {
+        let path: Vec<S> = []
+        let current = state.clone()
+        path.push(current)
+        while parents[current.tag()] is .Some(parent) {
+            for ancestor in path {
+                if ancestor.tag() == parent.tag() { return .Err(.ParentCycle { state: state.tag() }) }
+            }
+            if path.len() >= MAX_DEPTH { return .Err(.DepthLimit { state: state.tag() }) }
+            path.push(parent)
+            current = parent
+        }
+        path.reverse()
+        paths.push(move path)
+    }
+    for state in std.Variants.values<S>() {
+        let leaf = state.clone()
+        while initials[leaf.tag()] is .Some(child) { leaf = child }
+        leaves.push(leaf)
+    }
+    .Ok(HierarchicalDefinition { table: move table, paths: move paths, leaves: move leaves })
+}
+
+/// Start at the recursively resolved initial leaf without running hooks.
+pub fn HierarchicalDefinition.start<S: std.Copy + std.EnumTag, K, E, C>(
+    definition: HierarchicalDefinition<S, K, E, C>
+) -> Machine<S> {
+    Machine { state: definition.leaves[definition.table.initial.tag()] }
+}
+
+/// Start and execute initial entry hooks from root to leaf using a caller-provided event.
+pub fn HierarchicalDefinition.start_with<S: std.Copy + std.EnumTag, K, E: std.Storable, C: std.Storable>(
+    definition: HierarchicalDefinition<S, K, E, C>, mut context: C, event: E
+) -> Machine<S> {
+    let machine = definition.start()
+    let path = definition.paths[machine.state.tag()]
+    for state in path {
+        if definition.table.hooks[state.tag()].enter is .Some(enter) { enter(mut context, event) }
+    }
+    machine
+}
+
+/// Only leaf snapshots are valid active configurations.
+pub fn HierarchicalDefinition.restore<S: std.Copy + std.EnumTag, K, E, C>(
+    definition: HierarchicalDefinition<S, K, E, C>, state: S
+) -> Option<Machine<S>> {
+    let index = state.tag()
+    if index >= definition.leaves.len() || definition.leaves[index].tag() != index { return .None }
+    .Some(Machine { state })
+}
+
+/// Root-to-leaf active state path, copied for introspection (not used by dispatch).
+pub fn HierarchicalDefinition.active_path<S: std.Copy + std.EnumTag, K, E, C>(
+    definition: HierarchicalDefinition<S, K, E, C>, machine: Machine<S>
+) -> Vec<S> {
+    definition.paths[machine.state.tag()].clone()
+}
+
+pub fn HierarchicalDefinition.is_active<S: std.Copy + std.EnumTag, K, E, C>(
+    definition: HierarchicalDefinition<S, K, E, C>, machine: Machine<S>, state: S
+) -> bool {
+    for active in definition.paths[machine.state.tag()] {
+        if active.tag() == state.tag() { return true }
+    }
+    false
+}
+
+pub fn HierarchicalDefinition.edges<S: std.Copy, K: std.Copy, E, C>(
+    definition: HierarchicalDefinition<S, K, E, C>
+) -> Vec<Edge<S, K>> {
+    definition.table.edges()
+}
+
+priv fn HierarchicalDefinition.select<S: std.Copy + std.EnumTag, K: std.Copy + std.EnumTag, E: std.Storable, C: std.Storable>(
+    definition: HierarchicalDefinition<S, K, E, C>, leaf: S, context: C, event: E
+) -> Selection {
+    let classify = definition.table.classify
+    let kind = classify(event)
+    let path = definition.paths[leaf.tag()]
+    let index = path.len()
+    let rejected = false
+    while index > 0 {
+        index -= 1
+        let selection = definition.table.select_kind(path[index], context, event, kind)
+        match selection {
+            .Selected(row) => return .Selected(row)
+            .Rejected => rejected = true
+            .Missing => ()
+        }
+    }
+    if rejected { .Rejected } else { .Missing }
+}
+
+priv fn HierarchicalDefinition.outcome<S: std.Copy + std.EnumTag, K, E, C>(
+    definition: HierarchicalDefinition<S, K, E, C>, leaf: S, selection: Selection
+) -> Outcome<S> {
+    match selection {
+        .Selected(index) => {
+            let compiled = definition.table.rows[index]
+            let target = if compiled.row.mode == .Internal { leaf } else { definition.leaves[compiled.row.target.tag()] }
+            .Transitioned { source: leaf, target, row: compiled.declaration, mode: compiled.row.mode }
+        }
+        .Rejected => .GuardRejected { state: leaf }
+        .Missing => .Unhandled { state: leaf }
+    }
+}
+
+pub fn HierarchicalDefinition.preview<S: std.Copy + std.EnumTag, K: std.Copy + std.EnumTag, E: std.Storable, C: std.Storable>(
+    definition: HierarchicalDefinition<S, K, E, C>, machine: Machine<S>, context: C, event: E
+) -> Outcome<S> {
+    definition.outcome(machine.state, definition.select(machine.state, context, event))
+}
+
+/// Shared ancestor prefix retained by an external transition. If an authored endpoint
+/// is the common ancestor, the external transition exits/re-enters that endpoint.
+priv fn HierarchicalDefinition.boundary<S: std.Copy + std.EnumTag, K, E, C>(
+    definition: HierarchicalDefinition<S, K, E, C>, source: S, target: S
+) -> u64 {
+    let a = definition.paths[source.tag()]
+    let b = definition.paths[target.tag()]
+    let common = 0u64
+    while common < a.len() && common < b.len() && a[common].tag() == b[common].tag() {
+        common += 1
+    }
+    if common > 0 && (common == a.len() || common == b.len()) { common - 1 } else { common }
+}
+
+/// Resolve leaf-first, bubbling to ancestors when no local guard passes. External
+/// transitions exit leaf-up to the boundary, run the action, commit the resolved leaf,
+/// then enter root-down from the boundary. Internal ancestor handlers preserve the leaf.
+pub fn HierarchicalDefinition.dispatch<S: std.Copy + std.EnumTag, K: std.Copy + std.EnumTag, E: std.Storable, C: std.Storable>(
+    definition: HierarchicalDefinition<S, K, E, C>, mut machine: Machine<S>, mut context: C, event: E
+) -> Outcome<S> {
+    let selection = definition.select(machine.state, context, event)
+    let result = definition.outcome(machine.state, selection)
+    if selection is .Selected(index) {
+        let row = definition.table.rows[index].row
+        if row.mode == .Internal {
+            if row.action is .Some(action) { action(mut context, event) }
+        } else {
+            let boundary = definition.boundary(row.source, row.target)
+            let old = definition.paths[machine.state.tag()]
+            let i = old.len()
+            while i > boundary {
+                i -= 1
+                if definition.table.hooks[old[i].tag()].exit is .Some(exit) { exit(mut context, event) }
+            }
+            if row.action is .Some(action) { action(mut context, event) }
+            machine.state = definition.leaves[row.target.tag()]
+            let next = definition.paths[machine.state.tag()]
+            for j in boundary..next.len() {
+                if definition.table.hooks[next[j].tag()].enter is .Some(enter) { enter(mut context, event) }
+            }
+        }
+    }
+    result
 }

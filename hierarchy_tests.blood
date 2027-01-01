@@ -1,0 +1,214 @@
+namespace clot
+
+@derive(Copy, Eq, Hash, Show, std.Variants, std.EnumTag)
+priv enum HState { Online, Active, Idle, Busy, Paused, Offline }
+
+@derive(Copy, Eq, Show, std.Variants, std.EnumTag)
+priv enum HEvent { Work, Pause, Resume, Stop, Wake, Reset, Ping, Reject, Unknown }
+
+priv struct HContext { log: Vec<str> }
+priv fn hkind(event: HEvent) -> HEvent { event }
+priv fn reject(_context: HContext, _event: HEvent) -> bool { false }
+priv fn action(mut c: HContext, _e: HEvent) { c.log.push("action") }
+priv fn online_in(mut c: HContext, _e: HEvent) { c.log.push("+online") }
+priv fn online_out(mut c: HContext, _e: HEvent) { c.log.push("-online") }
+priv fn active_in(mut c: HContext, _e: HEvent) { c.log.push("+active") }
+priv fn active_out(mut c: HContext, _e: HEvent) { c.log.push("-active") }
+priv fn idle_in(mut c: HContext, _e: HEvent) { c.log.push("+idle") }
+priv fn idle_out(mut c: HContext, _e: HEvent) { c.log.push("-idle") }
+priv fn busy_in(mut c: HContext, _e: HEvent) { c.log.push("+busy") }
+priv fn busy_out(mut c: HContext, _e: HEvent) { c.log.push("-busy") }
+priv fn paused_in(mut c: HContext, _e: HEvent) { c.log.push("+paused") }
+priv fn paused_out(mut c: HContext, _e: HEvent) { c.log.push("-paused") }
+priv fn offline_in(mut c: HContext, _e: HEvent) { c.log.push("+offline") }
+priv fn offline_out(mut c: HContext, _e: HEvent) { c.log.push("-offline") }
+
+priv fn htable() -> Result<HierarchicalDefinition<HState, HEvent, HEvent, HContext>, HierarchyError> {
+    HierarchicalDefinition.compile<HState, HEvent, HEvent, HContext>(.Online, hkind, [
+        Transition { source: .Idle, event: .Work, target: .Busy, action: .Some(action) },
+        Transition { source: .Busy, event: .Pause, target: .Paused, action: .Some(action) },
+        Transition { source: .Paused, event: .Resume, target: .Active, action: .Some(action) },
+        Transition { source: .Online, event: .Stop, target: .Offline, action: .Some(action) },
+        Transition { source: .Offline, event: .Wake, target: .Online, action: .Some(action) },
+        Transition { source: .Online, event: .Reset, target: .Idle, action: .Some(action) },
+        Transition { source: .Idle, event: .Ping, target: .Busy, guard: .Some(reject) },
+        Transition { source: .Online, event: .Ping, target: .Online, mode: .Internal, action: .Some(action) },
+        Transition { source: .Online, event: .Reject, target: .Offline, guard: .Some(reject) }
+    ], [
+        Hooks { state: .Online, enter: .Some(online_in), exit: .Some(online_out) },
+        Hooks { state: .Active, enter: .Some(active_in), exit: .Some(active_out) },
+        Hooks { state: .Idle, enter: .Some(idle_in), exit: .Some(idle_out) },
+        Hooks { state: .Busy, enter: .Some(busy_in), exit: .Some(busy_out) },
+        Hooks { state: .Paused, enter: .Some(paused_in), exit: .Some(paused_out) },
+        Hooks { state: .Offline, enter: .Some(offline_in), exit: .Some(offline_out) }
+    ], [
+        Node { state: .Online, initial: .Some(.Active) },
+        Node { state: .Active, parent: .Some(.Online), initial: .Some(.Idle) },
+        Node { state: .Idle, parent: .Some(.Active) },
+        Node { state: .Busy, parent: .Some(.Active) },
+        Node { state: .Paused, parent: .Some(.Online) }
+    ])
+}
+
+test "HSM recursively enters default leaf and stores only one state" {
+    let .Ok(table) = htable() else { assert false; return }
+    let machine = table.start()
+    assert machine.state() == .Idle
+    assert table.active_path(machine) == [.Online, .Active, .Idle]
+    assert table.is_active(machine, .Online)
+    assert table.is_active(machine, .Active)
+    assert !table.is_active(machine, .Busy)
+    assert table.restore(.Online).is_none()
+    assert table.restore(.Active).is_none()
+    assert table.restore(.Busy).is_some()
+    assert std.mem.size_of<Machine<HState>>() == std.mem.size_of<HState>()
+}
+
+test "HSM sibling and cousin transitions preserve the correct common ancestors" {
+    let .Ok(table) = htable() else { assert false; return }
+    let machine = table.start()
+    let context = HContext { log: [] }
+    assert table.preview(machine, context, .Work) == table.dispatch(mut machine, mut context, .Work)
+    assert context.log == ["-idle", "action", "+busy"]
+    assert machine.state() == .Busy
+    context.log.clear()
+    table.dispatch(mut machine, mut context, .Pause)
+    assert context.log == ["-busy", "-active", "action", "+paused"]
+    assert machine.state() == .Paused
+    context.log.clear()
+    table.dispatch(mut machine, mut context, .Resume)
+    assert context.log == ["-paused", "action", "+active", "+idle"]
+    assert machine.state() == .Idle
+}
+
+test "HSM ancestor handler exits entire subtree and target resolves its initial descendants" {
+    let .Ok(table) = htable() else { assert false; return }
+    let machine = table.start()
+    let context = HContext { log: [] }
+    assert table.dispatch(mut machine, mut context, .Stop) == .Transitioned { source: .Idle, target: .Offline, row: 3, mode: .External }
+    assert context.log == ["-idle", "-active", "-online", "action", "+offline"]
+    context.log.clear()
+    table.dispatch(mut machine, mut context, .Wake)
+    assert context.log == ["-offline", "action", "+online", "+active", "+idle"]
+    context.log.clear()
+    table.dispatch(mut machine, mut context, .Reset)
+    assert context.log == ["-idle", "-active", "-online", "action", "+online", "+active", "+idle"]
+}
+
+test "HSM failed child guard bubbles to internal ancestor handler without exiting leaf" {
+    let .Ok(table) = htable() else { assert false; return }
+    let machine = table.start()
+    let context = HContext { log: [] }
+    assert table.dispatch(mut machine, mut context, .Ping) == .Transitioned { source: .Idle, target: .Idle, row: 7, mode: .Internal }
+    assert context.log == ["action"]
+    assert table.dispatch(mut machine, mut context, .Reject) == .GuardRejected { state: .Idle }
+    assert table.dispatch(mut machine, mut context, .Unknown) == .Unhandled { state: .Idle }
+    assert context.log == ["action"]
+}
+
+test "HSM rejects invalid child links, missing default, duplicate declarations and cycles" {
+    let bad = HierarchicalDefinition.compile<HState, HEvent, HEvent, HContext>(.Online, hkind, [], [], [
+        Node { state: .Online, initial: .Some(.Idle) }
+    ])
+    assert bad is .Err(.InvalidInitialChild { state: 0 })
+    let missing = HierarchicalDefinition.compile<HState, HEvent, HEvent, HContext>(.Online, hkind, [], [], [
+        Node { state: .Idle, parent: .Some(.Online) }
+    ])
+    assert missing is .Err(.MissingInitial { state: 0 })
+    let duplicate = HierarchicalDefinition.compile<HState, HEvent, HEvent, HContext>(.Online, hkind, [], [], [
+        Node { state: .Online }, Node { state: .Online }
+    ])
+    assert duplicate is .Err(.DuplicateNode { node: 1 })
+    let cycle = HierarchicalDefinition.compile<HState, HEvent, HEvent, HContext>(.Online, hkind, [], [], [
+        Node { state: .Online, parent: .Some(.Active), initial: .Some(.Active) },
+        Node { state: .Active, parent: .Some(.Online), initial: .Some(.Online) }
+    ])
+    assert cycle is .Err(.ParentCycle { state: 0 })
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn hhot(table: HierarchicalDefinition<HState, HEvent, HEvent, ()>, mut machine: Machine<HState>, mut context: ()) {
+    table.dispatch(mut machine, mut context, .Stop)
+    let _ = table.dispatch(mut machine, mut context, .Wake)
+}
+
+@tag("native-only")
+test "HSM hierarchical dispatch allocates and copies no buffers" {
+    let .Ok(table) = HierarchicalDefinition.compile<HState, HEvent, HEvent, ()>(.Online, hkind, [
+        Transition { source: .Online, event: .Stop, target: .Offline },
+        Transition { source: .Offline, event: .Wake, target: .Online }
+    ], [], [
+        Node { state: .Online, initial: .Some(.Active) },
+        Node { state: .Active, parent: .Some(.Online), initial: .Some(.Idle) },
+        Node { state: .Idle, parent: .Some(.Active) }
+    ]) else { assert false; return }
+    let machine = table.start()
+    let context = ()
+    for _ in 0..1000 { hhot(table, mut machine, mut context) }
+    assert machine.state() == .Idle
+}
+
+@derive(Copy)
+priv struct HReference {}
+
+impl verify.Model<HState, HEvent> for HReference {
+    fn init(_model: Self, mut out: Vec<HState>) { out.push(.Idle) }
+    fn actions(_model: Self, _state: HState, mut out: Vec<HEvent>) {
+        for event in std.Variants.values<HEvent>() { out.push(event) }
+    }
+    fn step(_model: Self, state: HState, event: HEvent) -> Option<HState> {
+        .Some(match (state, event) {
+            (.Idle, .Work) => .Busy
+            (.Busy, .Pause) => .Paused
+            (.Paused, .Resume) => .Idle
+            (.Offline, .Wake) => .Idle
+            (.Idle, .Stop) | (.Busy, .Stop) | (.Paused, .Stop) => .Offline
+            (.Idle, .Reset) | (.Busy, .Reset) | (.Paused, .Reset) => .Idle
+            _ => state
+        })
+    }
+    fn check(_model: Self, state: HState, mut broken: Vec<verify.FailureId>) {
+        if state == .Active || state == .Online {
+            broken.push(verify.FailureId.invariant("hierarchy", .Custom("compound-is-not-active-leaf")))
+        }
+    }
+}
+
+impl verify.Named<HEvent> for HReference {
+    fn action_name(_model: Self, event: HEvent) -> str { "${event}" }
+}
+
+priv struct HSut {
+    table: HierarchicalDefinition<HState, HEvent, HEvent, HContext>
+    machine: Machine<HState>
+    context: HContext
+}
+
+impl verify.Sut<HState, HEvent> for HSut {
+    fn reset(mut sut: Self) {
+        sut.machine = sut.table.start()
+        sut.context.log.clear()
+    }
+    fn apply(mut sut: Self, event: HEvent) fails { verify.Refused } {
+        sut.context.log.clear()
+        let _ = sut.table.dispatch(mut sut.machine, mut sut.context, event)
+    }
+    fn observe(sut: Self) -> HState { sut.machine.state() }
+}
+
+test "Blood verify conforms real hierarchical dispatch to independent leaf reference" {
+    let .Ok(table) = htable() else { assert false; return }
+    let machine = table.start()
+    let sut = HSut { table: move table, machine, context: HContext { log: [] } }
+    let spec = verify.spec<HReference, HState, HEvent>(HReference {})
+    let space = spec.explore(.{ name: "clot-hierarchy" })
+    spec.conform(space, mut sut, .{ name: "clot-hierarchy-dispatch" })
+}
+
+test "HSM explicit activation runs all initial entry hooks in order" {
+    let .Ok(table) = htable() else { assert false; return }
+    let context = HContext { log: [] }
+    let machine = table.start_with(mut context, .Wake)
+    assert machine.state() == .Idle
+    assert context.log == ["+online", "+active", "+idle"]
+}
